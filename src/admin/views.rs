@@ -107,6 +107,7 @@ pub(super) fn error_page(status: StatusCode, title: &str, message: &str) -> Resp
 pub(super) fn dashboard_page(
     bindings: &[Binding],
     events: &[(Event, u32)],
+    provider_configured: bool,
     provider_connected: bool,
     csrf: &str,
     refresh_head: &str,
@@ -114,12 +115,24 @@ pub(super) fn dashboard_page(
     let content = if bindings.is_empty() {
         empty_dashboard(provider_connected)
     } else {
+        let banner = if provider_connected {
+            String::new()
+        } else if provider_configured {
+            format!(
+                r#"<section class="card status-card warn banner"><div class="status-icon">{ICON_ALERT}</div><div class="status-text"><strong>Cloudflare authorization required</strong><span>HostKnot cannot apply or revert DNS changes until Cloudflare is authorized again.</span></div><div class="status-actions"><a class="button small" href="/providers/cloudflare/connect?csrf={csrf}">Re-authorize</a><a class="button secondary small" href="/providers/cloudflare">Settings</a></div></section>"#,
+                csrf = escape_html(csrf)
+            )
+        } else {
+            format!(
+                r#"<section class="card status-card warn banner"><div class="status-icon">{ICON_ALERT}</div><div class="status-text"><strong>Cloudflare is not configured</strong><span>Configure a Cloudflare OAuth client to manage DNS records.</span></div><div class="status-actions"><a class="button small" href="/providers/cloudflare">Configure Cloudflare</a></div></section>"#
+            )
+        };
         let rows = bindings
             .iter()
             .map(|binding| binding_row(binding, csrf))
             .collect::<String>();
         format!(
-            r#"{stats}<section class="card table"><table><thead><tr><th>Hostname</th><th>Upstream</th><th>Status</th><th>Certificate</th><th>DNS</th><th><span class="sr-only">Actions</span></th></tr></thead><tbody>{rows}</tbody></table></section>"#,
+            r#"{banner}{stats}<section class="card table"><table><thead><tr><th>Hostname</th><th>Upstream</th><th>Status</th><th>Certificate</th><th>DNS</th><th><span class="sr-only">Actions</span></th></tr></thead><tbody>{rows}</tbody></table></section>"#,
             stats = binding_stats(bindings)
         )
     };
@@ -177,7 +190,13 @@ fn binding_stats(bindings: &[Binding]) -> String {
         .count();
     let attention = bindings
         .iter()
-        .filter(|binding| binding.status == BindingStatus::Degraded)
+        .filter(|binding| {
+            binding.status == BindingStatus::Degraded
+                || (!matches!(
+                    binding.status,
+                    BindingStatus::Active | BindingStatus::Draining
+                ) && binding.last_error.is_some())
+        })
         .count();
     let in_progress = total - serving - attention;
     let attention_class = if attention > 0 { " bad" } else { "" };
@@ -207,46 +226,51 @@ fn binding_row(binding: &Binding, csrf: &str) -> String {
     } else {
         format!("Upstream: {}", title_status(binding.health.as_str()))
     };
-    let degraded = binding.status == BindingStatus::Degraded;
-    let health_error = if degraded {
-        binding
-            .last_error
-            .as_deref()
-            .map(|error| {
-                format!(
-                    r#"<small class="health-error">{}</small>"#,
-                    escape_html(error)
-                )
-            })
-            .unwrap_or_default()
+    let error_html = binding
+        .last_error
+        .as_deref()
+        .map(|error| {
+            format!(
+                r#"<small class="health-error">{}</small>"#,
+                escape_html(error)
+            )
+        })
+        .unwrap_or_default();
+    let health_error = if binding.status == BindingStatus::Degraded {
+        error_html.as_str()
     } else {
-        String::new()
+        ""
     };
     let certificate = if draining {
         r#"<span class="meta"><i class="dot idle"></i>Retained during drain</span>"#.to_owned()
     } else {
-        let error = if degraded {
-            String::new()
+        let cert_error = if binding.status == BindingStatus::CertificatePending {
+            error_html.as_str()
         } else {
-            binding
-                .last_error
-                .as_deref()
-                .map(|error| format!("<small>{}</small>", escape_html(error)))
-                .unwrap_or_default()
+            ""
         };
         let status = binding.certificate_status.as_str();
         format!(
-            r#"<span class="meta"><i class="dot {status}"></i>{}</span>{error}"#,
+            r#"<span class="meta"><i class="dot {status}"></i>{}</span>{cert_error}"#,
             title_status(status),
         )
     };
-    let dns = if draining {
+    let dns_label = if draining {
         r#"<span class="meta"><i class="dot idle"></i>Released</span>"#
     } else if binding.proxied {
         r#"<span class="meta"><i class="dot cloudflare"></i>Cloudflare proxied</span>"#
     } else {
         r#"<span class="meta"><i class="dot idle"></i>DNS only</span>"#
     };
+    let dns_error = if matches!(
+        binding.status,
+        BindingStatus::DnsPending | BindingStatus::Updating | BindingStatus::Removing
+    ) {
+        error_html.as_str()
+    } else {
+        ""
+    };
+    let dns = format!("{dns_label}{dns_error}");
     let actions = if matches!(
         binding.status,
         BindingStatus::Removing | BindingStatus::Draining
@@ -692,9 +716,13 @@ code.upstream{display:inline-block;max-width:100%;overflow-x:auto;overflow-wrap:
 .status-card .status-icon{display:grid;place-items:center;flex:none;width:36px;height:36px;border-radius:10px;background:var(--idle-bg);color:var(--idle)}
 .status-card.good .status-icon{background:var(--ok-bg);color:var(--ok)}
 .status-card.pending .status-icon{background:var(--info-bg);color:var(--info)}
+.status-card.warn{border-color:var(--warn-line)}
+.status-card.warn .status-icon{background:var(--warn-bg);color:var(--warn)}
 .status-card .status-text{flex:1;min-width:0}
 .status-card strong,.status-card span{display:block}
 .status-card span{color:var(--muted);font-size:13.5px}
+.status-actions{display:flex;align-items:center;gap:8px;flex:none}
+.banner{margin-bottom:20px}
 .step{padding:24px}
 .step-head{display:flex;align-items:center;gap:12px;margin-bottom:10px}
 .step-num{display:grid;place-items:center;flex:none;width:28px;height:28px;border-radius:50%;background:var(--ink);color:var(--surface);font-size:13px;font-weight:700}
@@ -741,6 +769,7 @@ code.upstream{display:inline-block;max-width:100%;overflow-x:auto;overflow-wrap:
   .table td:nth-child(-n+2){grid-column:1/-1}
   .auth{padding-top:40px}
   .auth .brand-name{display:inline}
+  .status-card{flex-wrap:wrap}
 }
 @media(prefers-reduced-motion:reduce){*,*::before{animation:none!important;transition:none!important}}
 "#;

@@ -8,9 +8,10 @@ use std::{
 use axum::{
     Form, Json, Router,
     extract::{Path, State},
+    response::IntoResponse,
     routing::{get, post},
 };
-use hostknot::{CloudflareEndpoints, Config, HostKnot};
+use hostknot::{Clock, CloudflareEndpoints, Config, HostKnot};
 use reqwest::{Client, StatusCode, redirect::Policy};
 use serde_json::json;
 use tempfile::TempDir;
@@ -580,6 +581,419 @@ async fn reconnecting_requires_an_account_that_can_reach_existing_bindings() {
     assert!(!provider_page.contains("Connected"));
     // The original account still works (secret rotation stays possible).
     assert_eq!(authorize("account-a").await, StatusCode::SEE_OTHER);
+
+    running.shutdown().await;
+    fake_task.abort();
+}
+
+#[tokio::test]
+async fn invalid_grant_refresh_clears_tokens_surfaces_ui_and_recovers_after_reauthorization() {
+    let clock = Clock::system();
+    let fake_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake_addr = fake_listener.local_addr().unwrap();
+    let fake = Router::new()
+        .route(
+            "/oauth2/token",
+            post(|Form(form): Form<HashMap<String, String>>| async move {
+                match form["grant_type"].as_str() {
+                    "authorization_code" => {
+                        let suffix = if form.get("code").map(String::as_str) == Some("reauth-code")
+                        {
+                            "v2"
+                        } else {
+                            "v1"
+                        };
+                        Json(json!({
+                            "access_token": format!("access-{suffix}"),
+                            "refresh_token": format!("refresh-{suffix}"),
+                            "expires_in": 3600,
+                            "token_type": "bearer",
+                            "scope": "zone.read dns.write offline_access"
+                        }))
+                        .into_response()
+                    }
+                    "refresh_token" => (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({
+                            "error": "invalid_grant",
+                            "error_description": "refresh token expired"
+                        })),
+                    )
+                        .into_response(),
+                    other => panic!("unexpected grant_type: {other}"),
+                }
+            }),
+        )
+        .route(
+            "/client/v4/zones",
+            get(|| async {
+                Json(json!({"success": true, "errors": [], "result": [
+                    {"id": "zone-1", "name": "example.com"}
+                ]}))
+            }),
+        )
+        .route(
+            "/client/v4/zones/{zone}/dns_records",
+            get(|| async { Json(json!({"success": true, "errors": [], "result": []})) }).post(
+                |Json(record): Json<serde_json::Value>| async move {
+                    Json(json!({"success": true, "errors": [], "result": {
+                        "id": format!("record-{}", record["name"].as_str().unwrap_or("x")),
+                        "type": record["type"],
+                        "name": record["name"],
+                        "content": record["content"],
+                        "proxied": record["proxied"],
+                        "ttl": 1,
+                        "comment": record["comment"]
+                    }}))
+                },
+            ),
+        );
+    let fake_task = tokio::spawn(async move {
+        axum::serve(fake_listener, fake).await.unwrap();
+    });
+
+    let state = TempDir::new().unwrap();
+    let config = Config::for_test(
+        state.path(),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+    )
+    .with_clock(clock.clone())
+    .with_cloudflare_endpoints(CloudflareEndpoints {
+        authorization: Url::parse(&format!("http://{fake_addr}/oauth2/auth")).unwrap(),
+        token: Url::parse(&format!("http://{fake_addr}/oauth2/token")).unwrap(),
+        api: Url::parse(&format!("http://{fake_addr}/client/v4/")).unwrap(),
+    });
+    let running = HostKnot::start(config).await.unwrap();
+    let base = format!("http://{}", running.admin_addr());
+    let client = Client::builder()
+        .redirect(Policy::none())
+        .cookie_store(true)
+        .build()
+        .unwrap();
+    client
+        .post(format!("{base}/setup"))
+        .form(&[
+            ("token", running.bootstrap_token().unwrap().as_str()),
+            ("password", "correct horse battery staple"),
+            ("acme_email", "operator@example.com"),
+        ])
+        .send()
+        .await
+        .unwrap();
+
+    let provider_page = client
+        .get(format!("{base}/providers/cloudflare"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let csrf = hidden_value(&provider_page, "csrf");
+    client
+        .post(format!("{base}/providers/cloudflare/configure"))
+        .form(&[
+            ("csrf", csrf.as_str()),
+            ("client_id", "client"),
+            ("client_secret", "secret"),
+            ("scopes", "zone.read dns.write offline_access"),
+        ])
+        .send()
+        .await
+        .unwrap();
+
+    let authorize = |code: &'static str| {
+        let client = client.clone();
+        let base = base.clone();
+        let csrf = csrf.clone();
+        async move {
+            let connect = client
+                .get(format!("{base}/providers/cloudflare/connect?csrf={csrf}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(connect.status(), StatusCode::SEE_OTHER);
+            let authorization =
+                Url::parse(connect.headers()["location"].to_str().unwrap()).unwrap();
+            let query: HashMap<_, _> = authorization.query_pairs().into_owned().collect();
+            client
+                .get(format!(
+                    "{base}/oauth/cloudflare/callback?code={code}&state={}",
+                    query["state"]
+                ))
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+
+    assert_eq!(authorize("initial-code").await, StatusCode::SEE_OTHER);
+
+    // Connected page still allows re-authorization and credential rotation
+    // without disconnecting active bindings.
+    let connected_page = client
+        .get(format!("{base}/providers/cloudflare"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(connected_page.contains("Connected"));
+    assert!(connected_page.contains("Re-authorize"));
+    assert!(connected_page.contains("Change OAuth client credentials"));
+
+    // Create an active binding while the initial access token is still valid.
+    let first = client
+        .post(format!("{base}/bindings"))
+        .form(&[
+            ("csrf", csrf.as_str()),
+            ("hostname", "active.example.com"),
+            ("upstream_scheme", "http"),
+            ("upstream_port", "8080"),
+            ("proxied", "true"),
+            ("replace_existing", "false"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::SEE_OTHER);
+
+    // Expire the access token; the refresh token now returns 400 invalid_grant.
+    clock.advance(3601);
+
+    let second = client
+        .post(format!("{base}/bindings"))
+        .form(&[
+            ("csrf", csrf.as_str()),
+            ("hostname", "pending.example.com"),
+            ("upstream_scheme", "http"),
+            ("upstream_port", "8081"),
+            ("proxied", "true"),
+            ("replace_existing", "false"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    // Terminal refresh failure redirects to re-authorize instead of dead-ending.
+    assert_eq!(second.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        second.headers()["location"],
+        "/providers/cloudflare/connect/start"
+    );
+
+    // Provider page reflects that re-authorization is required rather than
+    // falsely claiming Connected.
+    let reauth_provider = client
+        .get(format!("{base}/providers/cloudflare"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(reauth_provider.contains("Re-authorization required"));
+    assert!(reauth_provider.contains("Authorize with Cloudflare"));
+    assert!(!reauth_provider.contains("<strong>Connected</strong>"));
+
+    // Dashboard shows the re-authorization banner, counts the errored pending
+    // binding under Need attention, places the DNS error in the DNS column
+    // (not Certificate), and logs the parsed OAuth detail.
+    let dashboard = client
+        .get(&base)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(dashboard.contains("Cloudflare authorization required"));
+    assert!(dashboard.contains("<span>Need attention</span><strong>1</strong>"));
+    assert!(dashboard.contains("invalid_grant: refresh token expired"));
+    let pending_row = dashboard
+        .split("<tr ")
+        .find(|row| row.contains("pending.example.com"))
+        .expect("pending binding row");
+    let cert_cell = pending_row
+        .split(r#"data-label="Certificate">"#)
+        .nth(1)
+        .and_then(|rest| rest.split("</td>").next())
+        .expect("certificate cell");
+    let dns_cell = pending_row
+        .split(r#"data-label="DNS">"#)
+        .nth(1)
+        .and_then(|rest| rest.split("</td>").next())
+        .expect("dns cell");
+    assert!(!cert_cell.contains("DNS provider authorization is required"));
+    assert!(dns_cell.contains("DNS provider authorization is required"));
+
+    // Re-authorizing without disconnecting active bindings recovers and
+    // nudges reconciliation so pending.example.com becomes Active.
+    assert_eq!(authorize("reauth-code").await, StatusCode::SEE_OTHER);
+    let mut recovered = false;
+    for _ in 0..40 {
+        let html = client
+            .get(&base)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let row = html
+            .split("<tr ")
+            .find(|row| row.contains("pending.example.com"))
+            .unwrap_or_default();
+        if row.contains(r#"class="pill active""#) {
+            assert!(!html.contains("Cloudflare authorization required"));
+            assert!(html.contains("<span>Need attention</span><strong>0</strong>"));
+            recovered = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        recovered,
+        "pending binding should become active after re-authorization"
+    );
+
+    running.shutdown().await;
+    fake_task.abort();
+}
+
+#[tokio::test]
+async fn non_terminal_refresh_failure_preserves_tokens_and_surfaces_oauth_detail() {
+    let clock = Clock::system();
+    let fake_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake_addr = fake_listener.local_addr().unwrap();
+    let fake = Router::new().route(
+        "/oauth2/token",
+        post(|Form(form): Form<HashMap<String, String>>| async move {
+            match form["grant_type"].as_str() {
+                "authorization_code" => Json(json!({
+                    "access_token": "access-v1",
+                    "refresh_token": "refresh-v1",
+                    "expires_in": 60,
+                    "token_type": "bearer",
+                    "scope": "zone.read dns.write offline_access"
+                }))
+                .into_response(),
+                "refresh_token" => (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": "invalid_request",
+                        "error_description": "unexpected parameter"
+                    })),
+                )
+                    .into_response(),
+                other => panic!("unexpected grant_type: {other}"),
+            }
+        }),
+    );
+    let fake_task = tokio::spawn(async move {
+        axum::serve(fake_listener, fake).await.unwrap();
+    });
+
+    let state = TempDir::new().unwrap();
+    let config = Config::for_test(
+        state.path(),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+    )
+    .with_clock(clock.clone())
+    .with_cloudflare_endpoints(CloudflareEndpoints {
+        authorization: Url::parse(&format!("http://{fake_addr}/oauth2/auth")).unwrap(),
+        token: Url::parse(&format!("http://{fake_addr}/oauth2/token")).unwrap(),
+        api: Url::parse(&format!("http://{fake_addr}/client/v4/")).unwrap(),
+    });
+    let running = HostKnot::start(config).await.unwrap();
+    let base = format!("http://{}", running.admin_addr());
+    let client = Client::builder()
+        .redirect(Policy::none())
+        .cookie_store(true)
+        .build()
+        .unwrap();
+    client
+        .post(format!("{base}/setup"))
+        .form(&[
+            ("token", running.bootstrap_token().unwrap().as_str()),
+            ("password", "correct horse battery staple"),
+            ("acme_email", "operator@example.com"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    let csrf = hidden_value(
+        &client
+            .get(format!("{base}/providers/cloudflare"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+        "csrf",
+    );
+    client
+        .post(format!("{base}/providers/cloudflare/configure"))
+        .form(&[
+            ("csrf", csrf.as_str()),
+            ("client_id", "client"),
+            ("client_secret", "secret"),
+            ("scopes", "zone.read dns.write offline_access"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    let connect = client
+        .get(format!("{base}/providers/cloudflare/connect?csrf={csrf}"))
+        .send()
+        .await
+        .unwrap();
+    let authorization = Url::parse(connect.headers()["location"].to_str().unwrap()).unwrap();
+    let query: HashMap<_, _> = authorization.query_pairs().into_owned().collect();
+    assert_eq!(
+        client
+            .get(format!(
+                "{base}/oauth/cloudflare/callback?code=ok&state={}",
+                query["state"]
+            ))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+
+    clock.advance(61);
+    let response = client
+        .post(format!("{base}/bindings"))
+        .form(&[
+            ("csrf", csrf.as_str()),
+            ("hostname", "broken.example.com"),
+            ("upstream_scheme", "http"),
+            ("upstream_port", "8080"),
+            ("proxied", "true"),
+            ("replace_existing", "false"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("400 Bad Request (invalid_request: unexpected parameter)"));
+
+    // Tokens were preserved, and the provider page still exposes Re-authorize.
+    let provider_page = client
+        .get(format!("{base}/providers/cloudflare"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(provider_page.contains("<strong>Connected</strong>"));
+    assert!(provider_page.contains("Re-authorize"));
 
     running.shutdown().await;
     fake_task.abort();

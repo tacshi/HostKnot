@@ -166,6 +166,7 @@ async fn index(State(state): State<Arc<AdminState>>, headers: HeaderMap) -> Resp
     Html(dashboard_page(
         &bindings,
         &grouped,
+        state.cloudflare.configured(),
         state.cloudflare.connected(),
         &csrf,
         &refresh,
@@ -364,10 +365,20 @@ async fn cloudflare_page(State(state): State<Arc<AdminState>>, headers: HeaderMa
     };
     let configured = state.cloudflare.configured();
     let connected = state.cloudflare.connected();
+    let has_dependent_bindings = state
+        .bindings
+        .list()
+        .unwrap_or_default()
+        .into_iter()
+        .any(|binding| binding.status.depends_on_provider());
+    let escaped_csrf = escape_html(&csrf);
     let status = if connected {
         format!(
-            r#"<section class="card status-card good"><div class="status-icon">{ICON_CHECK}</div><div class="status-text"><strong>Connected</strong><span>Cloudflare can manage DNS records.</span></div><form class="inline" method="post" action="/providers/cloudflare/disconnect"><input type="hidden" name="csrf" value="{}"><button class="danger small" type="submit">Disconnect</button></form></section>"#,
-            escape_html(&csrf)
+            r#"<section class="card status-card good"><div class="status-icon">{ICON_CHECK}</div><div class="status-text"><strong>Connected</strong><span>Cloudflare can manage DNS records.</span></div><div class="status-actions"><a class="button secondary small" href="/providers/cloudflare/connect?csrf={escaped_csrf}">Re-authorize</a><form class="inline" method="post" action="/providers/cloudflare/disconnect"><input type="hidden" name="csrf" value="{escaped_csrf}"><button class="danger small" type="submit">Disconnect</button></form></div></section>"#,
+        )
+    } else if configured && has_dependent_bindings {
+        format!(
+            r#"<section class="card status-card warn"><div class="status-icon">{ICON_ALERT}</div><div class="status-text"><strong>Re-authorization required</strong><span>Existing bindings depend on Cloudflare. Authorize Cloudflare again to resume managing DNS records.</span></div></section>"#
         )
     } else if configured {
         format!(
@@ -380,17 +391,18 @@ async fn cloudflare_page(State(state): State<Arc<AdminState>>, headers: HeaderMa
     };
     let callback = escape_html(state.cloudflare.callback_url().as_str());
     let credentials_fields = r#"<input type="hidden" name="scopes" value="zone.read dns.write offline_access"><label>Client ID<input name="client_id" autocomplete="off" spellcheck="false" required></label><label>Client secret<input name="client_secret" type="password" autocomplete="off" required></label>"#;
+    let reconfigure_credentials = format!(
+        r#"<details class="reconfigure"><summary>Change OAuth client credentials</summary><form class="card" method="post" action="/providers/cloudflare/configure"><input type="hidden" name="csrf" value="{escaped_csrf}"><div class="form-title"><h2>Replace saved credentials</h2></div>{credentials_fields}<div class="form-actions"><button type="submit">Save OAuth client</button></div></form></details>"#,
+    );
     let flow = if connected {
-        String::new()
+        reconfigure_credentials
     } else if configured {
         format!(
-            r#"<section class="card step"><div class="step-head"><span class="step-num">3</span><div><span class="step-label">In Cloudflare</span><h2>Authorize Cloudflare</h2></div></div><p>Open Cloudflare, review the requested DNS permissions, and approve access.</p><div class="step-actions"><a class="button" href="/providers/cloudflare/connect?csrf={csrf}">Authorize with Cloudflare</a></div></section><details class="reconfigure"><summary>Change OAuth client credentials</summary><form class="card" method="post" action="/providers/cloudflare/configure"><input type="hidden" name="csrf" value="{csrf}"><div class="form-title"><h2>Replace saved credentials</h2></div>{credentials_fields}<div class="form-actions"><button type="submit">Save OAuth client</button></div></form></details>"#,
-            csrf = escape_html(&csrf)
+            r#"<section class="card step"><div class="step-head"><span class="step-num">3</span><div><span class="step-label">In Cloudflare</span><h2>Authorize Cloudflare</h2></div></div><p>Open Cloudflare, review the requested DNS permissions, and approve access.</p><div class="step-actions"><a class="button" href="/providers/cloudflare/connect?csrf={escaped_csrf}">Authorize with Cloudflare</a></div></section>{reconfigure_credentials}"#,
         )
     } else {
         format!(
-            r#"<section class="card step"><div class="step-head"><span class="step-num">1</span><div><span class="step-label">In Cloudflare</span><h2>Use these OAuth settings</h2></div></div><p>Create an OAuth client, then enter these values on Cloudflare's <strong>Configure OAuth client</strong> screen.</p><p class="step-actions"><a class="button secondary" href="https://dash.cloudflare.com/?to=%2F%3Aaccount%2Foauth-clients" target="_blank" rel="noopener noreferrer">Create OAuth client in Cloudflare ↗</a></p><dl class="oauth-settings"><div><dt>Client name</dt><dd>HostKnot</dd></div><div><dt>Response type</dt><dd>Code</dd></div><div><dt>Grant types</dt><dd>Authorization Code + Refresh Token</dd></div><div><dt>Token authentication</dt><dd>Client Secret Basic</dd></div><div class="wide"><dt>Redirect (Callback) URL</dt><dd><code>{callback}</code></dd></div></dl><p><strong>After Continue:</strong> select <strong>Zone · Read</strong> and <strong>DNS · Edit</strong>. Keep the client <strong>Private</strong> and leave Client URL blank. Cloudflare's “Client URL required” badge only matters if you later make the client public.</p></section><form class="card step" method="post" action="/providers/cloudflare/configure"><input type="hidden" name="csrf" value="{}"><div class="step-head"><span class="step-num">2</span><div><span class="step-label">In HostKnot</span><h2>Paste the generated credentials</h2></div></div><p>Cloudflare shows the client secret once. Copy both values before leaving the page.</p>{credentials_fields}<div class="form-actions"><button type="submit">Save OAuth client</button></div></form>"#,
-            escape_html(&csrf)
+            r#"<section class="card step"><div class="step-head"><span class="step-num">1</span><div><span class="step-label">In Cloudflare</span><h2>Use these OAuth settings</h2></div></div><p>Create an OAuth client, then enter these values on Cloudflare's <strong>Configure OAuth client</strong> screen.</p><p class="step-actions"><a class="button secondary" href="https://dash.cloudflare.com/?to=%2F%3Aaccount%2Foauth-clients" target="_blank" rel="noopener noreferrer">Create OAuth client in Cloudflare ↗</a></p><dl class="oauth-settings"><div><dt>Client name</dt><dd>HostKnot</dd></div><div><dt>Response type</dt><dd>Code</dd></div><div><dt>Grant types</dt><dd>Authorization Code + Refresh Token</dd></div><div><dt>Token authentication</dt><dd>Client Secret Basic</dd></div><div class="wide"><dt>Redirect (Callback) URL</dt><dd><code>{callback}</code></dd></div></dl><p><strong>After Continue:</strong> select <strong>Zone · Read</strong> and <strong>DNS · Edit</strong>. Keep the client <strong>Private</strong> and leave Client URL blank. Cloudflare's “Client URL required” badge only matters if you later make the client public.</p></section><form class="card step" method="post" action="/providers/cloudflare/configure"><input type="hidden" name="csrf" value="{escaped_csrf}"><div class="step-head"><span class="step-num">2</span><div><span class="step-label">In HostKnot</span><h2>Paste the generated credentials</h2></div></div><p>Cloudflare shows the client secret once. Copy both values before leaving the page.</p>{credentials_fields}<div class="form-actions"><button type="submit">Save OAuth client</button></div></form>"#,
         )
     };
     Html(app_page(
@@ -585,11 +597,14 @@ async fn cloudflare_callback(
             state.bindings.nudge_reconciliation();
             Redirect::to("/providers/cloudflare").into_response()
         }
-        Err(_) => error_page(
-            StatusCode::BAD_REQUEST,
-            "Cloudflare authorization could not be completed",
-            "Cloudflare did not accept the authorization. Check the OAuth client settings and try again.",
-        ),
+        Err(error) => {
+            tracing::warn!(%error, "Cloudflare authorization callback failed");
+            error_page(
+                StatusCode::BAD_REQUEST,
+                "Cloudflare authorization could not be completed",
+                &error.to_string(),
+            )
+        }
     }
 }
 
@@ -647,10 +662,7 @@ async fn create_binding(
     match state.bindings.create(input.clone()).await {
         Ok(_) => Redirect::to("/").into_response(),
         Err(error) if crate::provider::is_authorization_required(&error) => {
-            if !state.cloudflare.configured() {
-                return Redirect::to("/providers/cloudflare").into_response();
-            }
-            Redirect::to("/providers/cloudflare/connect/start").into_response()
+            authorization_redirect(&state)
         }
         Err(error) if crate::provider::is_conflict(&error) => {
             let hostname = escape_html(&input.hostname);
@@ -738,6 +750,9 @@ async fn update_binding(
         .await
     {
         Ok(()) => Redirect::to("/").into_response(),
+        Err(error) if crate::provider::is_authorization_required(&error) => {
+            authorization_redirect(&state)
+        }
         Err(error) if crate::provider::is_drift(&error) => error_page(
             StatusCode::CONFLICT,
             "DNS records changed outside HostKnot",
@@ -885,6 +900,9 @@ async fn remove_binding(
     }
     match state.bindings.remove(&id).await {
         Ok(()) => Redirect::to("/").into_response(),
+        Err(error) if crate::provider::is_authorization_required(&error) => {
+            authorization_redirect(&state)
+        }
         Err(error) if crate::provider::is_drift(&error) => error_page(
             StatusCode::CONFLICT,
             "DNS records changed outside HostKnot",
@@ -897,4 +915,11 @@ async fn remove_binding(
             &error.to_string(),
         ),
     }
+}
+
+fn authorization_redirect(state: &AdminState) -> Response {
+    if !state.cloudflare.configured() {
+        return Redirect::to("/providers/cloudflare").into_response();
+    }
+    Redirect::to("/providers/cloudflare/connect/start").into_response()
 }

@@ -72,9 +72,13 @@ test("connect Cloudflare, bind, confirm replacement, and unbind", async ({ page 
   await page.getByRole("button", { name: "Bind domain" }).click();
   await expect(page.getByText("Connected", { exact: true })).toBeVisible();
   await expect(
+    page.getByRole("link", { name: "Re-authorize" })
+  ).toBeVisible();
+  await expect(
     page.getByRole("heading", { name: "Authorize Cloudflare" })
   ).toHaveCount(0);
-  await expect(page.getByText("Change OAuth client credentials")).toHaveCount(0);
+  await expect(page.getByLabel("Client ID")).not.toBeVisible();
+  await expect(page.getByText("Change OAuth client credentials")).toBeVisible();
   await page.goto(fixture.baseUrl);
   const appRow = page
     .locator("tr[data-binding-id]")

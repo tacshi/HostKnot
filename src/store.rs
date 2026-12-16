@@ -594,6 +594,40 @@ impl Store {
         Ok(true)
     }
 
+    /// Clears stored tokens only if the connection is still the one a failed
+    /// refresh started from; a reconnect while the refresh was in flight wins.
+    /// Returns whether the tokens were cleared.
+    pub fn clear_invalid_cloudflare_tokens(&self, previous_refresh_token: &str) -> Result<bool> {
+        let mut connection = self.connection()?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let stored: Option<Option<String>> = transaction
+            .query_row(
+                "SELECT refresh_token FROM provider_configuration WHERE provider = 'cloudflare'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let unchanged = match stored.flatten() {
+            Some(sealed) => {
+                self.vault.open("cloudflare.refresh_token", &sealed)? == previous_refresh_token
+            }
+            None => false,
+        };
+        if !unchanged {
+            return Ok(false);
+        }
+        transaction.execute(
+            "UPDATE provider_configuration SET
+               access_token = NULL, refresh_token = NULL, token_expires_at = NULL,
+               updated_at = ?1
+             WHERE provider = 'cloudflare'",
+            [self.now()],
+        )?;
+        transaction.commit()?;
+        Ok(true)
+    }
+
     /// Cloudflare zones that bindings still depend on: any not yet fully
     /// removed, including a create whose plan is saved but not yet applied.
     pub fn provider_zone_ids(&self) -> Result<Vec<String>> {
@@ -1149,6 +1183,46 @@ mod tests {
                 .unwrap()
         );
         assert!(store.cloudflare_tokens().unwrap().is_none());
+    }
+
+    #[test]
+    fn clearing_invalid_tokens_respects_concurrent_reconnect() {
+        let state = tempfile::TempDir::new().unwrap();
+        let store = Store::open(state.path()).unwrap();
+        store
+            .configure_cloudflare("client", "secret", "zone.read dns.write offline_access")
+            .unwrap();
+        store
+            .save_cloudflare_tokens("old-access", Some("old-refresh"), 0, "zone.read")
+            .unwrap();
+        // A concurrent reconnect saved newer tokens; a late failure for
+        // "old-refresh" must not wipe them out.
+        store
+            .save_cloudflare_tokens("new-access", Some("new-refresh"), 3600, "zone.read")
+            .unwrap();
+        assert!(
+            !store
+                .clear_invalid_cloudflare_tokens("old-refresh")
+                .unwrap()
+        );
+        assert_eq!(
+            store.cloudflare_tokens().unwrap().unwrap().access_token,
+            "new-access"
+        );
+        // Clearing the current invalid refresh token disconnects the tokens.
+        assert!(
+            store
+                .clear_invalid_cloudflare_tokens("new-refresh")
+                .unwrap()
+        );
+        assert!(store.cloudflare_tokens().unwrap().is_none());
+        assert!(!store.cloudflare_connected().unwrap());
+        // Already cleared is a no-op.
+        assert!(
+            !store
+                .clear_invalid_cloudflare_tokens("new-refresh")
+                .unwrap()
+        );
     }
 
     #[test]
