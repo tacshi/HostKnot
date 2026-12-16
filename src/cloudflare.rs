@@ -1,8 +1,4 @@
-use std::{
-    collections::HashMap,
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{collections::HashMap, sync::Arc};
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -144,8 +140,9 @@ impl Cloudflare {
         let status = response.status();
         let body = response.text().await?;
         if !status.is_success() {
+            let (_, detail) = parse_oauth_error(status, &body);
             tracing::warn!(%status, body = truncate_body(&body), "Cloudflare token exchange failed");
-            bail!("Cloudflare token exchange failed with {status}");
+            bail!("Cloudflare token exchange failed with {detail}");
         }
         let token: TokenResponse =
             serde_json::from_str(&body).context("decode Cloudflare token response")?;
@@ -237,20 +234,22 @@ impl Cloudflare {
     }
 
     async fn access_token(&self) -> Result<String> {
+        let now = self.store.clock().now();
         let current = self
             .store
             .cloudflare_tokens()?
             .ok_or(DnsError::AuthorizationRequired)?;
-        if current.expires_at > unix_now() + 30 {
+        if current.expires_at > now + 30 {
             return Ok(current.access_token);
         }
 
         let _guard = self.refresh_lock.lock().await;
+        let now = self.store.clock().now();
         let current = self
             .store
             .cloudflare_tokens()?
             .ok_or(DnsError::AuthorizationRequired)?;
-        if current.expires_at > unix_now() + 30 {
+        if current.expires_at > now + 30 {
             return Ok(current.access_token);
         }
         let refresh_token = current
@@ -275,8 +274,20 @@ impl Cloudflare {
         let status = response.status();
         let body = response.text().await?;
         if !status.is_success() {
+            let (oauth_error, detail) = parse_oauth_error(status, &body);
             tracing::warn!(%status, body = truncate_body(&body), "Cloudflare token refresh failed");
-            bail!("Cloudflare token refresh failed with {status}");
+            if refresh_requires_reauthorization(status, oauth_error.as_deref()) {
+                if self.store.clear_invalid_cloudflare_tokens(refresh_token)? {
+                    self.store.record_event(
+                        "provider",
+                        &format!(
+                            "Cloudflare token refresh rejected ({detail}); re-authorization required"
+                        ),
+                    )?;
+                }
+                return Err(DnsError::AuthorizationRequired.into());
+            }
+            bail!("Cloudflare token refresh failed with {detail}");
         }
         let token: TokenResponse =
             serde_json::from_str(&body).context("decode Cloudflare refresh response")?;
@@ -918,9 +929,111 @@ async fn decode_envelope_response<T: DeserializeOwned>(response: reqwest::Respon
     Ok(decoded)
 }
 
-fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock after Unix epoch")
-        .as_secs() as i64
+#[derive(Deserialize)]
+struct OAuthErrorResponse {
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
+fn parse_oauth_error(status: StatusCode, body: &str) -> (Option<String>, String) {
+    let parsed = serde_json::from_str::<OAuthErrorResponse>(body).ok();
+    let code = parsed
+        .as_ref()
+        .and_then(|response| response.error.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let description = parsed
+        .as_ref()
+        .and_then(|response| response.error_description.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(truncate_body);
+    let detail = match (code.as_deref(), description.as_deref()) {
+        (Some(code), Some(description)) => format!("{status} ({code}: {description})"),
+        (Some(code), None) => format!("{status} ({code})"),
+        (None, Some(description)) => format!("{status} ({description})"),
+        (None, None) => status.to_string(),
+    };
+    (code, detail)
+}
+
+fn refresh_requires_reauthorization(status: StatusCode, oauth_error: Option<&str>) -> bool {
+    status == StatusCode::UNAUTHORIZED
+        || (status == StatusCode::BAD_REQUEST
+            && matches!(
+                oauth_error,
+                Some(
+                    "invalid_grant"
+                        | "invalid_client"
+                        | "unauthorized_client"
+                        | "unsupported_grant_type"
+                        | "access_denied"
+                )
+            ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oauth_error_parser_extracts_code_and_description() {
+        let (code, detail) = parse_oauth_error(
+            StatusCode::BAD_REQUEST,
+            r#"{"error":"invalid_grant","error_description":"refresh token expired"}"#,
+        );
+        assert_eq!(code.as_deref(), Some("invalid_grant"));
+        assert_eq!(
+            detail,
+            "400 Bad Request (invalid_grant: refresh token expired)"
+        );
+
+        let (code, detail) = parse_oauth_error(
+            StatusCode::BAD_REQUEST,
+            r#"{"error":"unauthorized_client"}"#,
+        );
+        assert_eq!(code.as_deref(), Some("unauthorized_client"));
+        assert_eq!(detail, "400 Bad Request (unauthorized_client)");
+
+        let (code, detail) = parse_oauth_error(StatusCode::FORBIDDEN, "<html>challenge</html>");
+        assert_eq!(code, None);
+        assert_eq!(detail, "403 Forbidden");
+    }
+
+    #[test]
+    fn terminal_refresh_errors_require_reauthorization_only_when_appropriate() {
+        assert!(refresh_requires_reauthorization(
+            StatusCode::BAD_REQUEST,
+            Some("invalid_grant")
+        ));
+        assert!(refresh_requires_reauthorization(
+            StatusCode::BAD_REQUEST,
+            Some("unauthorized_client")
+        ));
+        assert!(refresh_requires_reauthorization(
+            StatusCode::BAD_REQUEST,
+            Some("invalid_client")
+        ));
+        assert!(refresh_requires_reauthorization(
+            StatusCode::UNAUTHORIZED,
+            None
+        ));
+        assert!(!refresh_requires_reauthorization(
+            StatusCode::BAD_REQUEST,
+            Some("invalid_request")
+        ));
+        assert!(!refresh_requires_reauthorization(
+            StatusCode::BAD_REQUEST,
+            None
+        ));
+        assert!(!refresh_requires_reauthorization(
+            StatusCode::FORBIDDEN,
+            None
+        ));
+        assert!(!refresh_requires_reauthorization(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            None
+        ));
+    }
 }
